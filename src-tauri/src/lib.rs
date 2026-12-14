@@ -69,7 +69,7 @@ async fn save_todo(state: State<'_, AppState>, input: TodoInput) -> Result<Todo,
     let title = clean(&input.title);
     if title.is_empty() { return Err("待办事项不能为空".into()); }
     let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    sqlx::query("INSERT INTO todos (id, title, position) VALUES (?1, ?2, (SELECT COALESCE(MAX(position), -1) + 1 FROM todos)) ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = datetime('now')")
+    sqlx::query("INSERT INTO todos (id, title, position) VALUES (?1, ?2, (SELECT COALESCE(MIN(position), 0) - 1 FROM todos)) ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = datetime('now')")
         .bind(&id).bind(&title).execute(&state.pool).await.map_err(|e| e.to_string())?;
     sqlx::query_as::<_, Todo>("SELECT * FROM todos WHERE id = ?1").bind(id).fetch_one(&state.pool).await.map_err(|e| e.to_string())
 }
