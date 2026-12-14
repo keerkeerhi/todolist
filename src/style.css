@@ -81,12 +81,42 @@ input::placeholder { color: #b9b9be; }
 }
 .done .todo-title { color: #a1a1a6; text-decoration: line-through; }
 .edit { flex: 1; min-width: 0; padding: 11px 0; }
+.remind-badge {
+  flex: 0 0 auto;
+  margin-right: 4px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  background: #eaf5ef;
+  color: #1d5c45;
+  font-size: 11px;
+  white-space: nowrap;
+}
 .item-actions { display: flex; align-items: center; gap: 2px; opacity: 0; }
-.todo-item:hover .item-actions { opacity: 1; }
+.todo-item:hover .item-actions,
+.todo-item:focus-within .item-actions { opacity: 1; }
 .item-actions button { width: 20px; font-size: 13px; color: #b0b0b5; }
 .item-actions button:hover { color: #007aff; }
+.item-actions .remind { font-size: 12px; }
+.item-actions .remind:hover { color: #ff9500; }
 .item-actions .delete { font-size: 15px; }
 .item-actions .delete:hover { color: #ff3b30; }
+
+.remind-editor {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 0 9px 28px;
+  border-bottom: 1px solid #f2f2f4;
+  font-size: 12px;
+}
+.remind-editor input {
+  padding: 4px 7px;
+  border: 1px solid #e5e5ea;
+  border-radius: 6px;
+  background: #ffffff;
+}
+.remind-editor button { color: #007aff; }
+.remind-editor button:disabled { opacity: 0.4; }
+.remind-editor .delete { margin-left: auto; color: #8e8e93; }
+.remind-editor .delete:hover { color: #ff3b30; }
 
 .hint { margin: 26px 0; color: #a1a1a6; font-size: 13px; }
 

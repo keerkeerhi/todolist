@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 
-type Todo = { id: string; title: string; completed: number; position: number; created_at: string; updated_at: string };
+type Todo = { id: string; title: string; completed: number; position: number; remind_at: string | null; reminder_ref: string | null; created_at: string; updated_at: string };
 type Memo = { id: string; title: string; body: string; created_at: string; updated_at: string };
 type View = "todos" | "memos";
 
@@ -15,6 +15,9 @@ const memos = ref<Memo[]>([]);
 const todoDraft = ref("");
 const editingId = ref<string | null>(null);
 const editingText = ref("");
+const remindEditingId = ref<string | null>(null);
+const remindDraft = ref("");
+const remindSaving = ref(false);
 const selectedId = ref<string | null>(null);
 const memoTitle = ref("");
 const memoBody = ref("");
@@ -136,6 +139,54 @@ async function moveTodo(todo: Todo, direction: -1 | 1) {
     await loadTodos();
   } catch (err) {
     error.value = String(err);
+  }
+}
+
+function nextHourValue() {
+  const date = new Date();
+  date.setSeconds(0, 0);
+  date.setMinutes(0);
+  date.setHours(date.getHours() + 1);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function beginReminder(todo: Todo) {
+  remindEditingId.value = todo.id;
+  remindDraft.value = todo.remind_at ?? nextHourValue();
+}
+
+function formatRemindAt(value: string) {
+  const [date, time] = value.split("T");
+  const [, month, day] = date.split("-");
+  return `${Number(month)}月${Number(day)}日 ${time}`;
+}
+
+async function saveReminder(todo: Todo) {
+  const value = remindDraft.value;
+  if (!value) return;
+  remindSaving.value = true;
+  try {
+    await invoke<Todo>("set_todo_reminder", { id: todo.id, remindAt: value });
+    remindEditingId.value = null;
+    await loadTodos();
+  } catch (err) {
+    error.value = String(err);
+  } finally {
+    remindSaving.value = false;
+  }
+}
+
+async function clearReminder(todo: Todo) {
+  remindSaving.value = true;
+  try {
+    await invoke<Todo>("set_todo_reminder", { id: todo.id, remindAt: null });
+    remindEditingId.value = null;
+    await loadTodos();
+  } catch (err) {
+    error.value = String(err);
+  } finally {
+    remindSaving.value = false;
   }
 }
 
@@ -324,26 +375,42 @@ onMounted(() => { load(); checkForUpdates(); loadAppVersion(); });
         <p v-if="loading" class="hint">正在加载…</p>
         <p v-else-if="!todos.length" class="hint">暂无待办。写下第一件事开始。</p>
         <ul v-else class="todo-list">
-          <li v-for="todo in todos" :key="todo.id" class="todo-item" :class="{ done: !!todo.completed }">
-            <button class="check" :aria-label="todo.completed ? '标记未完成' : '标记完成'" @click="toggleTodo(todo)">
-              {{ todo.completed ? '✓' : '' }}
-            </button>
-            <input
-              v-if="editingId === todo.id"
-              v-model="editingText"
-              class="edit"
-              autofocus
-              @keyup.enter="saveEdit(todo)"
-              @keyup.esc="editingId = null"
-              @blur="saveEdit(todo)"
-            />
-            <span v-else class="todo-title" @click="beginEdit(todo)">{{ todo.title }}</span>
-            <div class="item-actions">
-              <button aria-label="上移" title="上移" @click.stop="moveTodo(todo, -1)">↑</button>
-              <button aria-label="下移" title="下移" @click.stop="moveTodo(todo, 1)">↓</button>
-              <button class="delete" aria-label="删除" title="删除" @click.stop="removeTodo(todo)">×</button>
-            </div>
-          </li>
+          <template v-for="todo in todos" :key="todo.id">
+            <li class="todo-item" :class="{ done: !!todo.completed }">
+              <button class="check" :aria-label="todo.completed ? '标记未完成' : '标记完成'" @click="toggleTodo(todo)">
+                {{ todo.completed ? '✓' : '' }}
+              </button>
+              <input
+                v-if="editingId === todo.id"
+                v-model="editingText"
+                class="edit"
+                autofocus
+                @keyup.enter="saveEdit(todo)"
+                @keyup.esc="editingId = null"
+                @blur="saveEdit(todo)"
+              />
+              <span v-else class="todo-title" @click="beginEdit(todo)">{{ todo.title }}</span>
+              <span v-if="todo.remind_at" class="remind-badge">⏰ {{ formatRemindAt(todo.remind_at) }}</span>
+              <div class="item-actions">
+                <button
+                  v-if="!todo.completed"
+                  class="remind"
+                  :aria-label="todo.remind_at ? '修改提醒' : '添加到系统提醒'"
+                  :title="todo.remind_at ? '修改提醒' : '添加到系统提醒'"
+                  @click.stop="remindEditingId === todo.id ? (remindEditingId = null) : beginReminder(todo)"
+                >⏰</button>
+                <button aria-label="上移" title="上移" @click.stop="moveTodo(todo, -1)">↑</button>
+                <button aria-label="下移" title="下移" @click.stop="moveTodo(todo, 1)">↓</button>
+                <button class="delete" aria-label="删除" title="删除" @click.stop="removeTodo(todo)">×</button>
+              </div>
+            </li>
+            <li v-if="remindEditingId === todo.id" class="remind-editor">
+              <input v-model="remindDraft" type="datetime-local" />
+              <button :disabled="remindSaving" @click="saveReminder(todo)">保存</button>
+              <button @click="remindEditingId = null">取消</button>
+              <button v-if="todo.remind_at" class="delete" :disabled="remindSaving" @click="clearReminder(todo)">移除提醒</button>
+            </li>
+          </template>
         </ul>
       </section>
 

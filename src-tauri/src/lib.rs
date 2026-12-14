@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqlitePoolOptions, FromRow, SqlitePool};
@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct AppState {
     pool: SqlitePool,
+    data_dir: PathBuf,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -17,6 +18,8 @@ struct Todo {
     title: String,
     completed: i64,
     position: i64,
+    remind_at: Option<String>,
+    reminder_ref: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -58,6 +61,239 @@ async fn init_pool(path: &Path) -> Result<SqlitePool, sqlx::Error> {
 
 fn clean(value: &str) -> String { value.trim().to_string() }
 
+/// 每条待办在系统提醒里都带一个标记，便于后续按待办取消或清理残留提醒。
+const REMINDER_MARKER: &str = "#red-horizon-todo:";
+
+fn reminder_marker(todo_id: &str) -> String { format!("{REMINDER_MARKER}{todo_id}") }
+
+/// 把 `YYYY-MM-DDTHH:MM` 拆成 (年, 月, 日, 时, 分)。
+fn split_remind_at(value: &str) -> Result<(i32, u32, u32, u32, u32), String> {
+    let (date, time) = value.split_once('T').ok_or_else(|| "提醒时间格式不正确".to_string())?;
+    let mut date_parts = date.split('-');
+    let mut time_parts = time.split(':');
+    let year = date_parts.next().and_then(|v| v.parse::<i32>().ok());
+    let month = date_parts.next().and_then(|v| v.parse::<u32>().ok());
+    let day = date_parts.next().and_then(|v| v.parse::<u32>().ok());
+    let hour = time_parts.next().and_then(|v| v.parse::<u32>().ok());
+    let minute = time_parts.next().and_then(|v| v.parse::<u32>().ok());
+    match (year, month, day, hour, minute) {
+        (Some(year), Some(month), Some(day), Some(hour), Some(minute)) => Ok((year, month, day, hour, minute)),
+        _ => Err("提醒时间格式不正确".to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system_reminder {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::split_remind_at;
+
+    /// 通过 JXA 操作「提醒事项」：add 新建一条带到期提醒的待办，delete 按引用或标记删除。
+    const SCRIPT: &str = r##"
+function run(argv) {
+  var app = Application('Reminders');
+  var listName = '小小清单';
+
+  function pickList() {
+    try {
+      var list = app.lists.byName(listName);
+      if (!list.exists()) {
+        app.lists.push(app.List({ name: listName }));
+        list = app.lists.byName(listName);
+      }
+      return list;
+    } catch (err) {
+      return app.lists[0];
+    }
+  }
+
+  function findByMarker(marker) {
+    var all = app.reminders();
+    var hits = [];
+    for (var i = 0; i < all.length; i++) {
+      var body = '';
+      try { body = all[i].body() || ''; } catch (err) {}
+      if (body.indexOf(marker) >= 0) hits.push(all[i]);
+    }
+    return hits;
+  }
+
+  if (argv[0] === 'add') {
+    var marker = argv[2];
+    var due = new Date(+argv[3], +argv[4] - 1, +argv[5], +argv[6], +argv[7], 0);
+    findByMarker(marker).forEach(function (item) { app.delete(item); });
+    pickList().reminders.push(app.Reminder({
+      name: argv[1],
+      body: marker,
+      dueDate: due,
+      remindMeDate: due
+    }));
+    var created = findByMarker(marker);
+    return created.length ? created[0].id() : '';
+  }
+
+  var reference = argv[1] || '';
+  var target = argv[2] || '';
+  var removed = 0;
+  var all = app.reminders();
+  for (var i = all.length - 1; i >= 0; i--) {
+    var item = all[i];
+    var matched = false;
+    if (reference && item.id() === reference) matched = true;
+    if (!matched && target) {
+      var body = '';
+      try { body = item.body() || ''; } catch (err) {}
+      if (body.indexOf(target) >= 0) matched = true;
+    }
+    if (matched) { app.delete(item); removed++; }
+  }
+  return 'removed:' + removed;
+}
+"##;
+
+    fn osascript(args: &[String]) -> Result<String, String> {
+        let output = Command::new("osascript")
+            .arg("-l").arg("JavaScript")
+            .arg("-e").arg(SCRIPT)
+            .args(args)
+            .output()
+            .map_err(|e| format!("无法调用系统脚本：{e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            if stderr.contains("-1743") || stderr.contains("Not authorized") {
+                return Err("没有权限写入「提醒事项」，请在 系统设置 → 隐私与安全性 → 自动化 中允许「小小清单」控制「提醒事项」".into());
+            }
+            return Err(format!("写入系统提醒事项失败：{stderr}"));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    pub fn create(_dir: &Path, marker: &str, title: &str, remind_at: &str) -> Result<String, String> {
+        let (year, month, day, hour, minute) = split_remind_at(remind_at)?;
+        osascript(&[
+            "add".into(),
+            title.to_string(),
+            marker.to_string(),
+            year.to_string(),
+            month.to_string(),
+            day.to_string(),
+            hour.to_string(),
+            minute.to_string(),
+        ])
+        .map_err(|err| err.trim().to_string())
+    }
+
+    pub fn delete(_dir: &Path, reference: &str, marker: &str) -> Result<(), String> {
+        osascript(&["delete".into(), reference.to_string(), marker.to_string()]).map(|_| ())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod system_reminder {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::split_remind_at;
+
+    fn ps_text(value: &str) -> String { value.replace('\'', "''") }
+
+    fn run_powershell(script: &str) -> Result<String, String> {
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .output()
+            .map_err(|e| format!("无法调用 PowerShell：{e}"))?;
+        if !output.status.success() {
+            return Err(format!("创建系统提醒任务失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// 到点先尝试原生 Toast 横幅，失败时退回系统消息框，保证提醒不会静默丢失。
+    fn reminder_script(title: &str) -> String {
+        format!(
+            r#"$ErrorActionPreference = 'Stop'
+$title = '小小清单'
+$body = '待办提醒：{body}'
+try {{
+  [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+  [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+  $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+  $texts = $xml.GetElementsByTagName('text')
+  [void]$texts.Item(0).AppendChild($xml.CreateTextNode($title))
+  [void]$texts.Item(1).AppendChild($xml.CreateTextNode($body))
+  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+  $appId = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\WindowsPowerShell\v1.0\powershell.exe'
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+}} catch {{
+  Add-Type -AssemblyName System.Windows.Forms
+  [void][System.Windows.Forms.MessageBox]::Show($body, $title, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+}}
+"#,
+            body = ps_text(title)
+        )
+    }
+
+    fn task_name(marker: &str) -> String {
+        let id = marker.rsplit(':').next().unwrap_or("todo");
+        format!("red-horizon-todo-{id}")
+    }
+
+    fn script_path(dir: &Path, task: &str) -> std::path::PathBuf {
+        dir.join("reminders").join(format!("{task}.ps1"))
+    }
+
+    pub fn create(dir: &Path, marker: &str, title: &str, remind_at: &str) -> Result<String, String> {
+        let (year, month, day, hour, minute) = split_remind_at(remind_at)?;
+        let task = task_name(marker);
+        let path = script_path(dir, &task);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建提醒目录失败：{e}"))?;
+        }
+        // PowerShell 5.1 读取无 BOM 的 UTF-8 会乱码，这里显式写入 BOM。
+        let mut content = String::from("\u{feff}");
+        content.push_str(&reminder_script(title));
+        fs::write(&path, content).map_err(|e| format!("写入提醒脚本失败：{e}"))?;
+
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{file}\"'; \
+             $trigger = New-ScheduledTaskTrigger -Once -At ([datetime]::ParseExact('{stamp}', 'yyyy-MM-dd HH:mm', $null)); \
+             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable; \
+             Register-ScheduledTask -TaskName '{task}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null",
+            file = path.display(),
+            stamp = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"),
+            task = ps_text(&task),
+        );
+        run_powershell(&script)?;
+        Ok(task)
+    }
+
+    pub fn delete(dir: &Path, reference: &str, marker: &str) -> Result<(), String> {
+        let task = if reference.is_empty() { task_name(marker) } else { reference.to_string() };
+        let _ = run_powershell(&format!(
+            "Unregister-ScheduledTask -TaskName '{}' -Confirm:$false -ErrorAction SilentlyContinue",
+            ps_text(&task)
+        ));
+        let _ = fs::remove_file(script_path(dir, &task));
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod system_reminder {
+    use std::path::Path;
+
+    pub fn create(_dir: &Path, _marker: &str, _title: &str, _remind_at: &str) -> Result<String, String> {
+        Err("当前系统暂不支持添加到系统提醒".into())
+    }
+
+    pub fn delete(_dir: &Path, _reference: &str, _marker: &str) -> Result<(), String> { Ok(()) }
+}
+
+
 #[tauri::command]
 async fn list_todos(state: State<'_, AppState>) -> Result<Vec<Todo>, String> {
     sqlx::query_as::<_, Todo>("SELECT * FROM todos ORDER BY completed ASC, position ASC, updated_at DESC")
@@ -97,12 +333,65 @@ async fn move_todo(state: State<'_, AppState>, id: String, direction: i64) -> Re
 
 #[tauri::command]
 async fn set_todo_completed(state: State<'_, AppState>, id: String, completed: bool) -> Result<(), String> {
+    if completed {
+        clear_reminder(&state, &id).await?;
+    }
     sqlx::query("UPDATE todos SET completed = ?1, updated_at = datetime('now') WHERE id = ?2")
         .bind(completed as i64).bind(id).execute(&state.pool).await.map_err(|e| e.to_string()).map(|_| ())
 }
 
 #[tauri::command]
+async fn set_todo_reminder(state: State<'_, AppState>, id: String, remind_at: Option<String>) -> Result<Todo, String> {
+    let todo = sqlx::query_as::<_, Todo>("SELECT * FROM todos WHERE id = ?1")
+        .bind(&id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?
+        .ok_or_else(|| "待办事项不存在".to_string())?;
+
+    let marker = reminder_marker(&id);
+    let _ = system_reminder::delete(&state.data_dir, todo.reminder_ref.as_deref().unwrap_or(""), &marker);
+
+    let (remind_at, reminder_ref) = match remind_at {
+        Some(value) => {
+            if value.trim().is_empty() { (None, None) }
+            else {
+                match system_reminder::create(&state.data_dir, &marker, &todo.title, &value) {
+                    Ok(reference) => (Some(value), Some(reference)),
+                    Err(err) => {
+                        // 旧的系统提醒已经删掉，这里同步清空数据库，避免界面显示一条不存在的提醒。
+                        sqlx::query("UPDATE todos SET remind_at = NULL, reminder_ref = NULL WHERE id = ?1")
+                            .bind(&id).execute(&state.pool).await.map_err(|e| e.to_string())?;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        None => (None, None),
+    };
+
+    sqlx::query("UPDATE todos SET remind_at = ?1, reminder_ref = ?2, updated_at = datetime('now') WHERE id = ?3")
+        .bind(&remind_at).bind(&reminder_ref).bind(&id)
+        .execute(&state.pool).await.map_err(|e| e.to_string())?;
+
+    sqlx::query_as::<_, Todo>("SELECT * FROM todos WHERE id = ?1")
+        .bind(id).fetch_one(&state.pool).await.map_err(|e| e.to_string())
+}
+
+/// 取消某条待办在系统里已经注册的提醒，并清空数据库里的提醒字段。
+async fn clear_reminder(state: &AppState, id: &str) -> Result<(), String> {
+    let existing = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        "SELECT remind_at, reminder_ref FROM todos WHERE id = ?1",
+    )
+    .bind(id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?;
+    let Some((remind_at, reminder_ref)) = existing else { return Ok(()) };
+    if remind_at.is_none() && reminder_ref.is_none() { return Ok(()); }
+
+    let _ = system_reminder::delete(&state.data_dir, reminder_ref.as_deref().unwrap_or(""), &reminder_marker(id));
+    sqlx::query("UPDATE todos SET remind_at = NULL, reminder_ref = NULL WHERE id = ?1")
+        .bind(id).execute(&state.pool).await.map_err(|e| e.to_string()).map(|_| ())
+}
+
+#[tauri::command]
 async fn delete_todo(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    clear_reminder(&state, &id).await?;
     sqlx::query("DELETE FROM todos WHERE id = ?1").bind(id).execute(&state.pool).await.map_err(|e| e.to_string()).map(|_| ())
 }
 
@@ -138,11 +427,11 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             fs::create_dir_all(&dir)?;
             let pool = tauri::async_runtime::block_on(init_pool(&dir.join("red-horizon.db")))?;
-            app.manage(AppState { pool });
+            app.manage(AppState { pool, data_dir: dir });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list_todos, save_todo, set_todo_completed, delete_todo, move_todo,
+            list_todos, save_todo, set_todo_completed, delete_todo, move_todo, set_todo_reminder,
             list_memos, save_memo, delete_memo
         ])
         .run(tauri::generate_context!())
