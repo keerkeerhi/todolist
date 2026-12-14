@@ -1,6 +1,6 @@
 [package]
 name = "red-horizon-todolist"
-version = "0.1.0"
+version = "0.2.3"
 description = "A focused todolist and memo app"
 authors = ["you"]
 edition = "2021"
