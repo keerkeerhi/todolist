@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,9 @@ struct Todo {
     reminder_ref: Option<String>,
     created_at: String,
     updated_at: String,
+    /// 是否已触发过系统提醒（由提醒脚本写的标记文件推断，数据库不存此列）。
+    #[sqlx(default)]
+    reminded: bool,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -60,6 +64,22 @@ async fn init_pool(path: &Path) -> Result<SqlitePool, sqlx::Error> {
 }
 
 fn clean(value: &str) -> String { value.trim().to_string() }
+
+/// 扫描提醒目录下的 `.reminded` 标记文件，返回已经触发过提醒的待办 id 集合。
+/// 标记文件由系统提醒脚本（Windows 计划任务）到点时写入，App 不运行也能记录。
+fn collect_reminded_ids(dir: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let Ok(entries) = fs::read_dir(dir.join("reminders")) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(id) = name.strip_suffix(".reminded") {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
 
 /// 每条待办在系统提醒里都带一个标记，便于后续按待办取消或清理残留提醒。
 const REMINDER_MARKER: &str = "#red-horizon-todo:";
@@ -217,29 +237,29 @@ mod system_reminder {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// 到点先尝试原生 Toast 横幅，失败时退回系统消息框，保证提醒不会静默丢失。
-    fn reminder_script(title: &str) -> String {
+    /// 到点弹一个置顶消息框（不点 OK 不关闭）+ 提示音，并写入「已提醒」标记文件。
+    /// 不依赖 App 是否运行：Windows 计划任务独立触发此脚本。
+    fn reminder_script(title: &str, marker_file: &str) -> String {
         format!(
             r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
 $title = '小小清单'
 $body = '待办提醒：{body}'
-try {{
-  [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
-  [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
-  $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
-  $texts = $xml.GetElementsByTagName('text')
-  [void]$texts.Item(0).AppendChild($xml.CreateTextNode($title))
-  [void]$texts.Item(1).AppendChild($xml.CreateTextNode($body))
-  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-  $appId = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\WindowsPowerShell\v1.0\powershell.exe'
-  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
-}} catch {{
-  Add-Type -AssemblyName System.Windows.Forms
-  [void][System.Windows.Forms.MessageBox]::Show($body, $title, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-}}
+# 写入已提醒标记，App 下次读取列表时会显示「已提醒」
+New-Item -ItemType File -Path '{marker_file}' -Force | Out-Null
+# 播放系统提示音
+try {{ [System.Media.SystemSounds]::Exclamation.Play() }} catch {{}}
+# ServiceNotification 让消息框显示在最前，不点 OK 不关闭
+[System.Windows.Forms.MessageBox]::Show($body, $title, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information, [System.Windows.Forms.MessageBoxDefaultButton]::Button1, [System.Windows.Forms.MessageBoxOptions]::ServiceNotification)
 "#,
-            body = ps_text(title)
+            body = ps_text(title),
+            marker_file = ps_text(marker_file),
         )
+    }
+
+    fn marker_path(dir: &Path, marker: &str) -> std::path::PathBuf {
+        let id = marker.rsplit(':').next().unwrap_or("todo");
+        dir.join("reminders").join(format!("{id}.reminded"))
     }
 
     fn task_name(marker: &str) -> String {
@@ -255,12 +275,15 @@ try {{
         let (year, month, day, hour, minute) = split_remind_at(remind_at)?;
         let task = task_name(marker);
         let path = script_path(dir, &task);
+        let marker_file = marker_path(dir, marker);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建提醒目录失败：{e}"))?;
         }
+        // 重新设置提醒 = 重置为「未提醒」，清掉旧标记文件。
+        let _ = fs::remove_file(&marker_file);
         // PowerShell 5.1 读取无 BOM 的 UTF-8 会乱码，这里显式写入 BOM。
         let mut content = String::from("\u{feff}");
-        content.push_str(&reminder_script(title));
+        content.push_str(&reminder_script(title, &marker_file.display().to_string()));
         fs::write(&path, content).map_err(|e| format!("写入提醒脚本失败：{e}"))?;
 
         let script = format!(
@@ -284,6 +307,7 @@ try {{
             ps_text(&task)
         ));
         let _ = fs::remove_file(script_path(dir, &task));
+        let _ = fs::remove_file(marker_path(dir, marker));
         Ok(())
     }
 }
@@ -302,8 +326,13 @@ mod system_reminder {
 
 #[tauri::command]
 async fn list_todos(state: State<'_, AppState>) -> Result<Vec<Todo>, String> {
-    sqlx::query_as::<_, Todo>("SELECT * FROM todos ORDER BY completed ASC, position ASC, updated_at DESC")
-        .fetch_all(&state.pool).await.map_err(|e| e.to_string())
+    let mut todos = sqlx::query_as::<_, Todo>("SELECT * FROM todos ORDER BY completed ASC, position ASC, updated_at DESC")
+        .fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
+    let reminded_ids = collect_reminded_ids(&state.data_dir);
+    for todo in todos.iter_mut() {
+        todo.reminded = todo.remind_at.is_some() && reminded_ids.contains(&todo.id);
+    }
+    Ok(todos)
 }
 
 #[tauri::command]
