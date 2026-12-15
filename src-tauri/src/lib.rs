@@ -193,16 +193,22 @@ function run(argv) {
 #[cfg(target_os = "windows")]
 mod system_reminder {
     use std::fs;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
 
     use super::split_remind_at;
+
+    /// Windows 创建控制台子进程默认会分配并闪现一个控制台窗口（蓝色命令框）。
+    /// 加上 CREATE_NO_WINDOW 让 powershell 子进程完全后台运行，不弹任何窗口。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn ps_text(value: &str) -> String { value.replace('\'', "''") }
 
     fn run_powershell(script: &str) -> Result<String, String> {
         let output = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("无法调用 PowerShell：{e}"))?;
         if !output.status.success() {
