@@ -32,6 +32,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # 需要完整历史才能从上一个 tag 生成更新日志
+          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -47,6 +50,24 @@ jobs:
         if: matrix.target != ''
         run: rustup target add ${{ matrix.target }}
 
+      - name: Generate changelog
+        shell: bash
+        run: |
+          git config --global i18n.logOutputEncoding utf-8
+          git config --global core.quotepath false
+          git fetch --tags --force
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            LOGS=$(git log --pretty=format:'- %s' "$PREV_TAG..HEAD" 2>/dev/null || true)
+          fi
+          if [ -z "$LOGS" ]; then LOGS=$(git log --pretty=format:'- %s' -20 2>/dev/null || true); fi
+          if [ -z "$LOGS" ]; then LOGS="- 版本更新"; fi
+          {
+            echo 'RELEASE_BODY<<CHGLOG_END_MARKER'
+            echo "$LOGS"
+            echo 'CHGLOG_END_MARKER'
+          } >> "$GITHUB_ENV"
+
       - name: Build and publish GitHub Release
         uses: tauri-apps/tauri-action@v1
         env:
@@ -56,7 +77,7 @@ jobs:
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseName: 小小清单 ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          releaseBody: Windows 和 macOS 安装包及自动更新文件
+          releaseBody: ${{ env.RELEASE_BODY || '版本更新' }}
           releaseDraft: false
           prerelease: false
           uploadUpdaterJson: true
