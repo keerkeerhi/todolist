@@ -35,16 +35,27 @@ input::placeholder { color: #b9b9be; }
 
 .content { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 
-.update-banner {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 8px 28px;
+.update-card {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 28px;
   font-size: 12px;
   color: #1d5c45;
   background: #eaf5ef;
   border-bottom: 1px solid #d8ecdf;
 }
-.update-banner button { color: #0a7a52; font-weight: 600; }
-.update-banner button:disabled { opacity: 0.5; }
+.update-head { display: flex; align-items: baseline; gap: 10px; }
+.update-head strong { font-size: 13px; }
+.update-current { color: #6e8e7d; }
+.update-notes { max-height: 140px; overflow: auto; background: #ffffff; border: 1px solid #d8ecdf; border-radius: 6px; padding: 8px 10px; }
+.update-notes pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 11px; color: #3a3a3c; line-height: 1.5; }
+.update-progress { display: flex; align-items: center; gap: 10px; }
+.progress-bar { flex: 1; height: 6px; background: #d8ecdf; border-radius: 3px; overflow: hidden; }
+.progress-fill { height: 100%; background: #0a7a52; transition: width 0.2s ease; }
+.update-actions { display: flex; align-items: center; gap: 12px; }
+.update-actions button:not(.dismiss) { color: #0a7a52; font-weight: 600; }
+.update-actions button:disabled { opacity: 0.5; }
+.update-actions .dismiss { color: #8e8e93; }
+.update-actions a { color: #0a7a52; text-decoration: underline; }
 
 .error {
   padding: 8px 28px;
@@ -91,6 +102,7 @@ input::placeholder { color: #b9b9be; }
   font-size: 11px;
   white-space: nowrap;
 }
+.remind-badge.reminded { background: #f0f0f2; color: #8e8e93; }
 .item-actions { display: flex; align-items: center; gap: 2px; opacity: 0; }
 .todo-item:hover .item-actions,
 .todo-item:focus-within .item-actions { opacity: 1; }

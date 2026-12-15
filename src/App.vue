@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 
-type Todo = { id: string; title: string; completed: number; position: number; remind_at: string | null; reminder_ref: string | null; created_at: string; updated_at: string };
+type Todo = { id: string; title: string; completed: number; position: number; remind_at: string | null; reminder_ref: string | null; created_at: string; updated_at: string; reminded: boolean };
 type Memo = { id: string; title: string; body: string; created_at: string; updated_at: string };
 type View = "todos" | "memos";
 
@@ -26,9 +26,16 @@ const loading = ref(true);
 const error = ref("");
 const pendingUpdate = shallowRef<Awaited<ReturnType<typeof check>> | null>(null);
 const updateVersion = ref("");
+const updateBody = ref("");
 const updating = ref(false);
+const downloading = ref(false);
+const downloadProgress = ref(0);
+const downloadedBytes = ref(0);
+const downloadTotal = ref(0);
+const updateReady = ref(false);
 const isMac = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 const appVersion = ref("");
+const releasesUrl = "https://github.com/keerkeerhi/todolist/releases/latest";
 
 const remaining = computed(() => todos.value.filter((todo) => !todo.completed).length);
 const selectedMemo = computed(() => memos.value.find((memo) => memo.id === selectedId.value) ?? null);
@@ -67,6 +74,7 @@ async function checkForUpdates() {
     if (update) {
       pendingUpdate.value = update;
       updateVersion.value = update.version;
+      updateBody.value = update.body ?? "";
     }
   } catch {
     // 更新检查是可选的，失败不打扰正常使用
@@ -75,13 +83,35 @@ async function checkForUpdates() {
 
 async function installUpdate() {
   if (isMac || !pendingUpdate.value) return;
+  if (updateReady.value) {
+    await relaunch();
+    return;
+  }
   updating.value = true;
+  downloading.value = true;
+  downloadProgress.value = 0;
+  downloadedBytes.value = 0;
+  downloadTotal.value = 0;
   try {
-    await pendingUpdate.value.downloadAndInstall();
+    await pendingUpdate.value.downloadAndInstall((event) => {
+      if (event.event === "Started") {
+        downloadProgress.value = 0;
+        downloadTotal.value = event.data.contentLength ?? 0;
+      } else if (event.event === "Progress") {
+        downloadedBytes.value += event.data.chunkLength;
+        if (downloadTotal.value > 0) downloadProgress.value = Math.min(100, Math.round((downloadedBytes.value / downloadTotal.value) * 100));
+      } else if (event.event === "Finished") {
+        downloadProgress.value = 100;
+      }
+    });
+    downloading.value = false;
+    updateReady.value = true;
+    // 下载安装完成后自动重启应用完成替换
     await relaunch();
   } catch (err) {
     error.value = `更新失败：${String(err)}`;
     updating.value = false;
+    downloading.value = false;
   }
 }
 
@@ -336,7 +366,17 @@ watch(view, (nextView) => {
   nextTick(() => setMemoEditorContent(selectedMemo.value?.body ?? memoBody.value));
 });
 
-onMounted(() => { load(); checkForUpdates(); loadAppVersion(); });
+// App 运行时定时刷新列表，让「已提醒」状态在提醒触发后能自动显现。
+let remindPollTimer: number | undefined;
+onMounted(() => {
+  load();
+  checkForUpdates();
+  loadAppVersion();
+  remindPollTimer = window.setInterval(() => { void loadTodos(); }, 60000);
+});
+onUnmounted(() => {
+  if (remindPollTimer) window.clearInterval(remindPollTimer);
+});
 </script>
 
 <template>
@@ -354,10 +394,23 @@ onMounted(() => { load(); checkForUpdates(); loadAppVersion(); });
     </aside>
 
     <main class="content">
-      <div v-if="pendingUpdate" class="update-banner">
-        发现新版本 {{ updateVersion }}
-        <button v-if="!isMac" :disabled="updating" @click="installUpdate">{{ updating ? '正在更新…' : '立即更新' }}</button>
-        <span v-else>请到 GitHub Releases 下载</span>
+      <div v-if="pendingUpdate" class="update-card">
+        <div class="update-head">
+          <strong>发现新版本 {{ updateVersion }}</strong>
+          <span v-if="appVersion" class="update-current">当前 {{ appVersion }}</span>
+        </div>
+        <div v-if="updateBody" class="update-notes"><pre>{{ updateBody }}</pre></div>
+        <div v-if="downloading" class="update-progress">
+          <div class="progress-bar"><div class="progress-fill" :style="{ width: downloadProgress + '%' }"></div></div>
+          <span>正在下载 {{ downloadProgress }}%</span>
+        </div>
+        <div class="update-actions">
+          <button v-if="!isMac" :disabled="updating && !updateReady" @click="installUpdate">
+            {{ updateReady ? '重启完成更新' : (downloading ? '下载中…' : '立即更新') }}
+          </button>
+          <a v-else :href="releasesUrl" target="_blank" rel="noopener">到 GitHub Releases 下载</a>
+          <button class="dismiss" @click="pendingUpdate = null">稍后</button>
+        </div>
       </div>
       <div v-if="error" class="error">{{ error }} <button @click="load">重试</button></div>
 
@@ -390,7 +443,9 @@ onMounted(() => { load(); checkForUpdates(); loadAppVersion(); });
                 @blur="saveEdit(todo)"
               />
               <span v-else class="todo-title" @click="beginEdit(todo)">{{ todo.title }}</span>
-              <span v-if="todo.remind_at" class="remind-badge">⏰ {{ formatRemindAt(todo.remind_at) }}</span>
+              <span v-if="todo.remind_at" class="remind-badge" :class="{ reminded: todo.reminded }">
+                {{ todo.reminded ? '已提醒 · ' + formatRemindAt(todo.remind_at) : '⏰ ' + formatRemindAt(todo.remind_at) }}
+              </span>
               <div class="item-actions">
                 <button
                   v-if="!todo.completed"
