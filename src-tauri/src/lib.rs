@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +48,37 @@ struct MemoInput {
     id: Option<String>,
     title: String,
     body: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+struct SyncTodo {
+    id: String,
+    title: String,
+    completed: i64,
+    position: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+struct SyncMemo {
+    id: String,
+    title: String,
+    body: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SyncData {
+    todos: Vec<SyncTodo>,
+    memos: Vec<SyncMemo>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Tombstone {
+    id: String,
+    deleted_at: String,
 }
 
 async fn init_pool(path: &Path) -> Result<SqlitePool, sqlx::Error> {
@@ -453,6 +484,153 @@ async fn delete_memo(state: State<'_, AppState>, id: String) -> Result<(), Strin
     sqlx::query("DELETE FROM memos WHERE id = ?1").bind(id).execute(&state.pool).await.map_err(|e| e.to_string()).map(|_| ())
 }
 
+fn tombstone_map(list: &[Tombstone]) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for item in list {
+        let id = item.id.trim();
+        let deleted_at = item.deleted_at.trim();
+        if id.is_empty() || deleted_at.is_empty() { continue; }
+        match map.get(id) {
+            Some(prev) if prev.as_str() >= deleted_at => {}
+            _ => { map.insert(id.to_string(), deleted_at.to_string()); }
+        }
+    }
+    map
+}
+
+async fn export_sync_data(pool: &SqlitePool) -> Result<SyncData, String> {
+    let todos = sqlx::query_as::<_, SyncTodo>(
+        "SELECT id, title, completed, position, created_at, updated_at FROM todos",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let memos = sqlx::query_as::<_, SyncMemo>(
+        "SELECT id, title, body, created_at, updated_at FROM memos",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(SyncData { todos, memos })
+}
+
+#[tauri::command]
+async fn sync_export(state: State<'_, AppState>) -> Result<SyncData, String> {
+    export_sync_data(&state.pool).await
+}
+
+/// 把云端快照合并到本地：按 updated_at 取较新版本，并应用删除墓碑，最后返回合并后的完整本地数据。
+/// 提醒字段（remind_at / reminder_ref）属于本机系统提醒，不参与同步。
+#[tauri::command]
+async fn sync_merge(
+    state: State<'_, AppState>,
+    remote: SyncData,
+    deleted_todos: Vec<Tombstone>,
+    deleted_memos: Vec<Tombstone>,
+) -> Result<SyncData, String> {
+    let pool = state.pool.clone();
+    let todo_tombs = tombstone_map(&deleted_todos);
+    let memo_tombs = tombstone_map(&deleted_memos);
+
+    for todo in remote.todos {
+        let id = todo.id.trim().to_string();
+        let title = todo.title.trim().to_string();
+        let updated_at = if todo.updated_at.trim().is_empty() {
+            todo.created_at.trim().to_string()
+        } else {
+            todo.updated_at.trim().to_string()
+        };
+        if id.is_empty() || title.is_empty() || updated_at.is_empty() { continue; }
+        if let Some(deleted_at) = todo_tombs.get(&id) {
+            if deleted_at.as_str() >= updated_at.as_str() { continue; }
+        }
+        let local = sqlx::query_as::<_, (String, i64)>("SELECT updated_at, completed FROM todos WHERE id = ?1")
+            .bind(&id).fetch_optional(&pool).await.map_err(|e| e.to_string())?;
+        let completed = if todo.completed != 0 { 1i64 } else { 0i64 };
+        match local {
+            None => {
+                let created_at = if todo.created_at.trim().is_empty() {
+                    updated_at.clone()
+                } else {
+                    todo.created_at.trim().to_string()
+                };
+                sqlx::query("INSERT INTO todos (id, title, completed, position, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+                    .bind(&id).bind(&title).bind(completed).bind(todo.position).bind(&created_at).bind(&updated_at)
+                    .execute(&pool).await.map_err(|e| e.to_string())?;
+            }
+            Some((local_updated, local_completed)) => {
+                if updated_at.as_str() > local_updated.as_str() {
+                    sqlx::query("UPDATE todos SET title = ?1, completed = ?2, position = ?3, updated_at = ?4 WHERE id = ?5")
+                        .bind(&title).bind(completed).bind(todo.position).bind(&updated_at).bind(&id)
+                        .execute(&pool).await.map_err(|e| e.to_string())?;
+                    if completed != 0 && local_completed == 0 {
+                        clear_reminder(&state, &id).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    for memo in remote.memos {
+        let id = memo.id.trim().to_string();
+        let updated_at = if memo.updated_at.trim().is_empty() {
+            memo.created_at.trim().to_string()
+        } else {
+            memo.updated_at.trim().to_string()
+        };
+        if id.is_empty() || updated_at.is_empty() { continue; }
+        if let Some(deleted_at) = memo_tombs.get(&id) {
+            if deleted_at.as_str() >= updated_at.as_str() { continue; }
+        }
+        let local = sqlx::query_as::<_, (String,)>("SELECT updated_at FROM memos WHERE id = ?1")
+            .bind(&id).fetch_optional(&pool).await.map_err(|e| e.to_string())?;
+        let raw_title = memo.title.trim().to_string();
+        let title = if raw_title.is_empty() { "未命名备忘录".to_string() } else { raw_title };
+        let body = memo.body.trim().to_string();
+        match local {
+            None => {
+                let created_at = if memo.created_at.trim().is_empty() {
+                    updated_at.clone()
+                } else {
+                    memo.created_at.trim().to_string()
+                };
+                sqlx::query("INSERT INTO memos (id, title, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)")
+                    .bind(&id).bind(&title).bind(&body).bind(&created_at).bind(&updated_at)
+                    .execute(&pool).await.map_err(|e| e.to_string())?;
+            }
+            Some((local_updated,)) => {
+                if updated_at.as_str() > local_updated.as_str() {
+                    sqlx::query("UPDATE memos SET title = ?1, body = ?2, updated_at = ?3 WHERE id = ?4")
+                        .bind(&title).bind(&body).bind(&updated_at).bind(&id)
+                        .execute(&pool).await.map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
+    for (id, deleted_at) in &todo_tombs {
+        let local = sqlx::query_as::<_, (String,)>("SELECT updated_at FROM todos WHERE id = ?1")
+            .bind(id).fetch_optional(&pool).await.map_err(|e| e.to_string())?;
+        if let Some((local_updated,)) = local {
+            if local_updated.as_str() <= deleted_at.as_str() {
+                clear_reminder(&state, id).await?;
+                sqlx::query("DELETE FROM todos WHERE id = ?1").bind(id).execute(&pool).await.map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    for (id, deleted_at) in &memo_tombs {
+        let local = sqlx::query_as::<_, (String,)>("SELECT updated_at FROM memos WHERE id = ?1")
+            .bind(id).fetch_optional(&pool).await.map_err(|e| e.to_string())?;
+        if let Some((local_updated,)) = local {
+            if local_updated.as_str() <= deleted_at.as_str() {
+                sqlx::query("DELETE FROM memos WHERE id = ?1").bind(id).execute(&pool).await.map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    export_sync_data(&pool).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -467,7 +645,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_todos, save_todo, set_todo_completed, delete_todo, move_todo, set_todo_reminder,
-            list_memos, save_memo, delete_memo
+            list_memos, save_memo, delete_memo, sync_export, sync_merge
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
