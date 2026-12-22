@@ -103,6 +103,7 @@ const loginLoading = ref(false);
 const authError = ref("");
 const loginStatusHint = ref("");
 const wechatQrImageUrl = ref("");
+const loginQrExpired = ref(false);
 const vipModalOpen = ref(false);
 const vipOrderLoading = ref(false);
 const vipError = ref("");
@@ -143,8 +144,11 @@ const vipPriceText = computed(() => {
   return Number.isInteger(price) ? String(price) : price.toFixed(2);
 });
 
+const LOGIN_POLL_INTERVAL = 2000;
+
 let toastTimer: number | undefined;
 let loginPollTimer: number | undefined;
+let loginExpireTimer: number | undefined;
 let vipPollTimer: number | undefined;
 let activeLoginTicket = "";
 let activeVipOrderId = "";
@@ -200,7 +204,25 @@ function stopLoginPolling() {
     window.clearTimeout(loginPollTimer);
     loginPollTimer = undefined;
   }
+  if (loginExpireTimer) {
+    window.clearTimeout(loginExpireTimer);
+    loginExpireTimer = undefined;
+  }
   activeLoginTicket = "";
+}
+// 页面隐藏时暂停登录轮询，恢复可见后立即查询一次，减少无效云函数调用
+function scheduleLoginPoll() {
+  if (loginPollTimer) {
+    window.clearTimeout(loginPollTimer);
+    loginPollTimer = undefined;
+  }
+  if (!authModalOpen.value || !activeLoginTicket || loginQrExpired.value || document.hidden) return;
+  loginPollTimer = window.setTimeout(() => { void pollWechatLogin(); }, LOGIN_POLL_INTERVAL);
+}
+function handleVisibilityChange() {
+  if (!document.hidden && authModalOpen.value && activeLoginTicket && !loginQrExpired.value && !loginPollTimer) {
+    void pollWechatLogin();
+  }
 }
 function stopVipPolling() {
   if (vipPollTimer) {
@@ -234,6 +256,7 @@ function openAuthModal() {
   authError.value = "";
   loginStatusHint.value = "正在获取微信登录二维码…";
   wechatQrImageUrl.value = "";
+  loginQrExpired.value = false;
   authModalOpen.value = true;
   void startWechatLogin();
 }
@@ -242,12 +265,14 @@ function closeAuthModal() {
   authModalOpen.value = false;
   wechatQrImageUrl.value = "";
   loginStatusHint.value = "";
+  loginQrExpired.value = false;
 }
 
 async function startWechatLogin() {
   stopLoginPolling();
   authError.value = "";
   loginLoading.value = true;
+  loginQrExpired.value = false;
   wechatQrImageUrl.value = "";
   loginStatusHint.value = "正在获取微信登录二维码…";
   try {
@@ -256,12 +281,14 @@ async function startWechatLogin() {
     loginStatusHint.value = "请使用微信扫一扫登录";
     // 直接展示微信官方二维码图片；扫码确认由服务端完成，桌面端不会跳转到其他网站
     wechatQrImageUrl.value = ticket.qrImageUrl;
-    loginPollTimer = window.setTimeout(() => { void pollWechatLogin(); }, 800);
+    scheduleLoginPoll();
     const ttl = (Number(ticket.expiresAt) || Date.now() + 300000) - Date.now();
-    window.setTimeout(() => {
-      if (authModalOpen.value && activeLoginTicket === ticket.ticket) {
-        void startWechatLogin();
-      }
+    // 二维码过期后停止轮询，等待用户手动点击刷新，避免弹窗长时间开启持续消耗云函数资源
+    loginExpireTimer = window.setTimeout(() => {
+      if (!authModalOpen.value || activeLoginTicket !== ticket.ticket) return;
+      stopLoginPolling();
+      loginQrExpired.value = true;
+      loginStatusHint.value = "二维码已过期，请点击刷新";
     }, Math.max(1000, ttl));
   } catch (err) {
     loginStatusHint.value = "";
@@ -272,6 +299,7 @@ async function startWechatLogin() {
 }
 
 async function pollWechatLogin() {
+  loginPollTimer = undefined;
   const ticket = activeLoginTicket;
   if (!ticket) return;
   try {
@@ -291,12 +319,14 @@ async function pollWechatLogin() {
     loginStatusHint.value = result.status === "scanned" ? "已扫码，请在微信中点击确认登录" : "请使用微信扫一扫登录";
   } catch (err) {
     if (ticket !== activeLoginTicket) return;
+    const message = (err instanceof ApiError && err.message) || "二维码已失效，请点击刷新";
     stopLoginPolling();
-    loginStatusHint.value = (err instanceof ApiError && err.message) || "二维码已失效，请点击刷新";
+    if (/过期|失效/.test(message)) loginQrExpired.value = true;
+    loginStatusHint.value = message;
     return;
   }
   if (ticket === activeLoginTicket) {
-    loginPollTimer = window.setTimeout(() => { void pollWechatLogin(); }, 800);
+    scheduleLoginPoll();
   }
 }
 
@@ -952,8 +982,10 @@ onMounted(() => {
   loadAppVersion();
   void refreshAccountQuietly();
   remindPollTimer = window.setInterval(() => { void loadTodos(); }, 60000);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
 });
 onUnmounted(() => {
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (remindPollTimer) window.clearInterval(remindPollTimer);
   if (toastTimer) window.clearTimeout(toastTimer);
   stopLoginPolling();
@@ -1134,10 +1166,10 @@ onUnmounted(() => {
         </div>
         <p class="modal-desc">使用微信扫描二维码登录账号，登录后可开通 VIP 同步待办和备忘录。</p>
         <div class="wechat-qr-box">
-          <img v-if="wechatQrImageUrl" class="wechat-qr" :src="wechatQrImageUrl" alt="微信登录二维码" />
-          <div v-else class="qr-placeholder">{{ loginStatusHint || '加载中…' }}</div>
+          <img v-if="wechatQrImageUrl && !loginQrExpired" class="wechat-qr" :src="wechatQrImageUrl" alt="微信登录二维码" />
+          <div v-else class="qr-placeholder">{{ loginQrExpired ? '二维码已过期，请点击下方按钮刷新' : (loginStatusHint || '加载中…') }}</div>
         </div>
-        <p v-if="wechatQrImageUrl" class="login-hint">{{ loginStatusHint }}</p>
+        <p v-if="wechatQrImageUrl && !loginQrExpired" class="login-hint">{{ loginStatusHint }}</p>
         <p v-if="authError" class="form-error">{{ authError }}</p>
         <button class="primary" :disabled="loginLoading" @click="startWechatLogin">{{ loginLoading ? '正在获取…' : '刷新二维码' }}</button>
       </div>
